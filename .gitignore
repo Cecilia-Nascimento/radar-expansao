@@ -1,0 +1,19 @@
+# Segredos — NUNCA versionar
+.env
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Dados e logs locais
+data/
+*.log
+
+# IDE / Sistema operacional
+.vscode/
+Thumbs.db
+
+# n8n local
+.n8n/
