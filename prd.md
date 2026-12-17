@@ -103,6 +103,7 @@ O dashboard apresenta a evolução desses indicadores e uma leitura resumida (fa
 - Municípios acima de 500 mil habitantes (capitais e grandes centros).
 - Login e controle de acesso ao dashboard.
 - Previsão de faturamento por loja.
+- **Histórico de rankings**: guardar uma cópia de cada ranking calculado (*snapshot*), para comparar a evolução das posições ao longo do tempo. Nesta versão, o histórico dos parâmetros é mantido pelo Git.
 
 ## 6. Premissas e limitações dos dados
 
