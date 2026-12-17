@@ -446,3 +446,151 @@ Guarda **exatamente os dias publicados pela fonte**: sem preenchimento de buraco
 | `dt_atualizacao` | `TIMESTAMPTZ` | `DEFAULT now()` |
 
 **Escrita em todas as tabelas da silver:** upsert pela chave primária (`INSERT ... ON CONFLICT (pk) DO UPDATE`). Reprocessar o mesmo dado não duplica linhas. A chave primária é o que garante a remoção de duplicados exigida pelo enunciado.
+
+### 3.3 Gold — tabelas de negócio
+
+Cada tabela da gold responde a pelo menos uma pergunta do `prd.md`.
+
+| Tabela | Grão | Perguntas |
+|---|---|---|
+| `gold.parametro` | 1 parâmetro | Explicação do ranking no Streamlit |
+| `gold.indicadores_municipio` | 1 município (**todos**) | P2, P3 |
+| `gold.ranking_expansao` | 1 município **elegível com dados completos** | P1 |
+| `gold.contexto_macro` | 1 mês | P4, P5 |
+
+**Escrita:** recarga completa (`TRUNCATE` + `INSERT`) **dentro de uma única transação**. O Streamlit nunca enxerga uma tabela vazia ou pela metade: ou vê a versão anterior inteira, ou a nova inteira.
+
+#### `gold.parametro`
+
+Regras de negócio configuráveis. Mantida por script *seed* em `sql/`. **O histórico de alterações é o próprio Git** (`git log` do arquivo de seed), com o motivo de cada mudança na mensagem do commit.
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `chave` | `TEXT` | PK |
+| `valor` | `NUMERIC(12,4)` | `NOT NULL` |
+| `categoria` | `TEXT` | `CHECK (categoria IN ('peso', 'filtro', 'limite_macro'))` |
+| `unidade` | `TEXT` | Ex.: `fração`, `habitantes`, `p.p.`, `%`, `meses` |
+| `descricao` | `TEXT` | Explicação em linguagem de negócio. É lida pelo Streamlit. |
+
+Conteúdo inicial:
+
+| `chave` | `valor` | `categoria` | `unidade` | `descricao` |
+|---|---|---|---|---|
+| `peso_populacao` | 0.30 | peso | fração | Tamanho do mercado: volume potencial de clientes |
+| `peso_pct_60_mais` | 0.30 | peso | fração | Proporção de idosos, maiores consumidores de medicamentos de uso contínuo |
+| `peso_crescimento` | 0.25 | peso | fração | Potencial de ampliação da demanda |
+| `peso_pib_per_capita` | 0.15 | peso | fração | Peso reduzido: mede produção, não renda das famílias |
+| `pop_minima` | 50000 | filtro | habitantes | Abaixo disso, mercado pequeno para o modelo de loja |
+| `pop_maxima` | 500000 | filtro | habitantes | Acima disso, fora da estratégia atual (aluguel e concorrência) |
+| `limite_selic_pp` | 0.25 | limite_macro | p.p. | Variação mínima da Selic em 12 meses para sinalizar mudança |
+| `limite_ipca_pp` | 0.25 | limite_macro | p.p. | Variação mínima do IPCA 12m para sinalizar aceleração ou desaceleração |
+| `meses_comparacao_ipca` | 3 | limite_macro | meses | Janela de comparação do IPCA 12m |
+| `limite_cambio_pct` | 5 | limite_macro | % | Variação mínima do câmbio em 12 meses para sinalizar mudança |
+
+**Validação obrigatória:** antes de calcular o ranking, o pipeline verifica se a soma dos parâmetros da categoria `peso` é **exatamente 1**. Se não for, o pipeline **interrompe com erro** e não publica um ranking distorcido. (Um `CHECK` do Postgres não compara várias linhas, por isso a validação fica no pipeline.)
+
+#### `gold.indicadores_municipio`
+
+Uma linha por município do Brasil, elegível ou não.
+
+| Coluna | Tipo | Origem / regra |
+|---|---|---|
+| `cod_municipio` | `INTEGER` | PK |
+| `nome_municipio` | `TEXT` | `dim_municipio` |
+| `sigla_uf` | `CHAR(2)` | `dim_uf` |
+| `nome_regiao` | `TEXT` | `dim_regiao` |
+| `populacao` | `INTEGER` | `populacao_estimada` do ano mais recente disponível |
+| `ano_populacao` | `SMALLINT` | Ano da estimativa usada |
+| `populacao_2022` | `INTEGER` | `pop_censo_total` (Censo 2022) |
+| `crescimento_pct` | `NUMERIC(8,2)` | `(populacao / populacao_2022 − 1) × 100` |
+| `pop_60_mais` | `INTEGER` | Soma dos indicadores do grupo `pop_60_mais` (nível 1 do Censo) |
+| `pct_60_mais` | `NUMERIC(6,2)` | `pop_60_mais / populacao_2022 × 100` |
+| `pib` | `NUMERIC(20,2)` | PIB em R$ do `ano_pib` |
+| `ano_pib` | `SMALLINT` | Ver regra do PIB per capita |
+| `populacao_ano_pib` | `INTEGER` | População do mesmo `ano_pib` |
+| `pib_per_capita` | `NUMERIC(14,2)` | `pib / populacao_ano_pib` |
+| `fl_elegivel` | `BOOLEAN` | `populacao` entre `pop_minima` e `pop_maxima` (`gold.parametro`) |
+| `fl_dados_completos` | `BOOLEAN` | `TRUE` se os 4 critérios do ranking estão preenchidos |
+| `dt_calculo` | `TIMESTAMPTZ` | Momento do cálculo |
+
+**Regra do PIB per capita (ano comum):**
+- `pop(Y)` = `populacao_estimada` do ano Y; se não existir e Y = 2022, `pop_censo_total`.
+- `ano_pib` = **maior ano Y em que existem `pib(Y)` e `pop(Y)`** para o município.
+- Nunca se divide o PIB de um ano pela população de outro.
+- Hoje o resultado é **2022** (PIB 2022 ÷ Censo 2022). Quando o PIB 2024 for publicado, passa automaticamente a **2024** (PIB 2024 ÷ estimativa 2024).
+
+**Rastreabilidade:** as colunas `ano_*` permitem voltar à silver pela chave (`cod_municipio`, `cod_indicador`, `ano`) e, de lá, à bronze pelo `id_resposta`.
+
+#### `gold.ranking_expansao`
+
+Uma linha por município com `fl_elegivel = TRUE` **e** `fl_dados_completos = TRUE`. Os elegíveis sem dados completos **não são descartados em silêncio**: aparecem em `gold.indicadores_municipio` com `fl_dados_completos = FALSE`, e o Streamlit os lista.
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `cod_municipio` | `INTEGER` | PK |
+| `nome_municipio`, `sigla_uf`, `nome_regiao` | `TEXT` | Para exibição |
+| `populacao`, `pct_60_mais`, `crescimento_pct`, `pib_per_capita` | — | Valores dos critérios (de `gold.indicadores_municipio`) |
+| `nota_populacao` | `NUMERIC(5,2)` | `PERCENT_RANK() OVER (ORDER BY populacao) × 100` |
+| `nota_pct_60_mais` | `NUMERIC(5,2)` | `PERCENT_RANK() OVER (ORDER BY pct_60_mais) × 100` |
+| `nota_crescimento` | `NUMERIC(5,2)` | `PERCENT_RANK() OVER (ORDER BY crescimento_pct) × 100` |
+| `nota_pib_per_capita` | `NUMERIC(5,2)` | `PERCENT_RANK() OVER (ORDER BY pib_per_capita) × 100` |
+| `nota_final` | `NUMERIC(5,2)` | Soma de cada nota × seu peso em `gold.parametro` |
+| `posicao_brasil` | `INTEGER` | `RANK() OVER (ORDER BY nota_final DESC, populacao DESC)` |
+| `posicao_regiao` | `INTEGER` | Idem, `PARTITION BY nome_regiao` |
+| `posicao_uf` | `INTEGER` | Idem, `PARTITION BY sigla_uf` |
+| `dt_calculo` | `TIMESTAMPTZ` | Momento do cálculo |
+
+**Por que percentil e não min-max:** o min-max usa só o menor e o maior valor como régua. Um único outlier (ex.: município com royalties de petróleo no PIB per capita) espremeria todos os outros perto de zero. O percentil mede a **posição relativa** ("melhor que X% dos elegíveis"), é robusto a outliers e espalha as notas de forma uniforme.
+
+**Universo de comparação fixo:** as notas são calculadas contra **todos os elegíveis do Brasil**, uma única vez. Filtros de região ou UF no Streamlit **não recalculam** as notas: um município tem a mesma nota em qualquer visão. As posições regional e estadual vêm das colunas `posicao_regiao` e `posicao_uf`.
+
+**Desempate:** em caso de nota final igual, fica à frente o município com maior população.
+
+#### `gold.contexto_macro`
+
+Uma linha por mês **completo**, de jan/2020 até o último mês encerrado. O mês corrente não entra, porque a média parcial do câmbio distorceria a comparação.
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `mes` | `DATE` | PK. Primeiro dia do mês. |
+| `ano_mes` | `INTEGER` | `AAAAMM` |
+| `selic_fim_mes` | `NUMERIC(6,2)` | Valor da Selic meta no último dia do mês (taxa de política: vale até a próxima decisão) |
+| `selic_var_12m_pp` | `NUMERIC(6,2)` | `selic_fim_mes − selic_fim_mes de 12 meses antes` |
+| `cambio_medio` | `NUMERIC(10,4)` | Média do câmbio nos dias com cotação no mês |
+| `cambio_var_12m_pct` | `NUMERIC(8,2)` | Variação % da média em relação ao mesmo mês do ano anterior |
+| `ipca_geral_mensal` | `NUMERIC(6,2)` | `ipca_geral_mensal` |
+| `ipca_geral_12m` | `NUMERIC(6,2)` | `ipca_geral_12m` |
+| `ipca_geral_12m_var_pp` | `NUMERIC(6,2)` | `ipca_geral_12m − ipca_geral_12m de N meses antes` (N = `meses_comparacao_ipca`) |
+| `ipca_farma_mensal` | `NUMERIC(6,2)` | `ipca_farma_mensal` |
+| `ipca_farma_12m` | `NUMERIC(6,2)` | `ipca_farma_12m` |
+| `dif_farma_geral_12m_pp` | `NUMERIC(6,2)` | `ipca_farma_12m − ipca_geral_12m` |
+| `leitura_farma` | `TEXT` | `'abaixo da inflação geral'` / `'acima da inflação geral'` / `'em linha com a inflação geral'` (diferença de até ±0,10 p.p.). **Descritiva: não entra na classificação.** |
+| `sinal_selic` | `TEXT` | `'favoravel'` / `'neutro'` / `'cautela'` |
+| `sinal_ipca` | `TEXT` | Idem |
+| `sinal_cambio` | `TEXT` | Idem |
+| `classificacao_geral` | `TEXT` | `'favoravel'` / `'neutro'` / `'cautela'` / `'sem dados suficientes'` |
+| `justificativa` | `TEXT` | Texto gerado a partir dos três sinais e das variações |
+| `dt_calculo` | `TIMESTAMPTZ` | Momento do cálculo |
+
+**Regras dos sinais** (limites em `gold.parametro`):
+
+| Sinal | 🟢 `favoravel` | 🟡 `neutro` | 🔴 `cautela` |
+|---|---|---|---|
+| `sinal_selic` | `selic_var_12m_pp < −limite_selic_pp` | Entre os limites | `selic_var_12m_pp > limite_selic_pp` |
+| `sinal_ipca` | `ipca_geral_12m_var_pp < −limite_ipca_pp` | Entre os limites | `ipca_geral_12m_var_pp > limite_ipca_pp` |
+| `sinal_cambio` | `cambio_var_12m_pct < −limite_cambio_pct` | Entre os limites | `cambio_var_12m_pct > limite_cambio_pct` |
+
+**Regra da classificação geral (assimétrica, por prudência):**
+
+| Condição | Classificação |
+|---|---|
+| Algum sinal nulo | `sem dados suficientes` |
+| 2 ou 3 sinais `cautela` | `cautela` |
+| 2 ou 3 sinais `favoravel` **e nenhum** `cautela` | `favoravel` |
+| Demais combinações | `neutro` |
+
+Exemplos: 🟢🟢🟢 → favorável · 🟢🟢🟡 → favorável · 🟢🟢🔴 → **neutro** · 🔴🔴🟢 → cautela · 🟡🟡🟡 → neutro.
+
+A regra exige mais para recomendar investir do que para recomendar cautela, coerente com uma decisão de expansão.
+
+**Por que o IPCA farmacêutico não é um sinal:** para uma farmácia, a direção "boa" é ambígua. Remédio subindo acima da inflação pode significar receita maior por venda ou perda de acesso do público B, C e D. Além disso, o preço é regulado (CMED). Transformar o indicador em verde ou vermelho seria criar uma regra que os dados não sustentam. Ele é apresentado de forma **descritiva** (P5).
