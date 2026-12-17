@@ -816,3 +816,115 @@ flowchart TD
 **Evidência exigida:** o workflow é exportado para `n8n/workflow.json`, e o print de uma execução bem-sucedida fica em `docs/`.
 
 **Observação:** em versões recentes do n8n, o nó *Execute Command* pode vir desabilitado por padrão, por segurança. A liberação é feita por variável de ambiente na inicialização do n8n (ver Seção 7).
+
+---
+
+## 6. Segurança
+
+### 6.1 Princípio do menor privilégio
+
+Cada componente se conecta ao banco com um usuário próprio, que acessa apenas o necessário.
+
+| Usuário (role) | Usado por | Permissões |
+|---|---|---|
+| `postgres` (administrador) | Execução manual dos scripts DDL no SQL Editor do Supabase | Total. **Nunca** usado pelo pipeline, pelo n8n ou pelo Streamlit. |
+| `radar_pipeline` | Pipeline Python e n8n | `USAGE` nos schemas `bronze`, `silver`, `gold` e `controle`; `SELECT`, `INSERT`, `UPDATE` e `TRUNCATE` nas tabelas. **Sem** `CREATE`/`DROP` (a estrutura só muda por script DDL). **Sem** `UPDATE` e `DELETE` na bronze (append-only garantido por permissão, não só por convenção). |
+| `radar_app` | Streamlit | `USAGE` no schema `gold` e `SELECT` nas tabelas da gold. **Nada mais.** Se a credencial vazar, ninguém consegue alterar dados nem ler a bronze. |
+
+Os privilégios padrão (`ALTER DEFAULT PRIVILEGES`) garantem que tabelas criadas no futuro recebam as mesmas permissões.
+
+### 6.2 Credenciais
+
+| Onde | Como |
+|---|---|
+| Desenvolvimento local | Arquivo `.env` (ignorado pelo Git). O `.env.example` versionado contém só os nomes das variáveis. |
+| Streamlit Community Cloud | *Secrets* do app (painel do Streamlit). Localmente, `.streamlit/secrets.toml` (ignorado pelo Git). |
+| n8n | Gerenciador de credenciais do próprio n8n (criptografado). |
+| Senhas dos usuários do banco | Definidas manualmente no SQL Editor (`ALTER ROLE ... PASSWORD`). **Nunca** gravadas em scripts versionados. |
+
+Variáveis de conexão, separadas em vez de uma URL pronta: `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`. A conexão é montada com `sqlalchemy.engine.URL.create()`, que faz o *encoding* de caracteres especiais da senha.
+
+### 6.3 Conexão com o Supabase
+
+- **Session pooler** (não a conexão direta, que é somente IPv6 e não funciona no Streamlit Cloud).
+- No pooler, o usuário tem o formato `<role>.<project_ref>` (ex.: `radar_pipeline.abcdefghij`).
+- `sslmode=require` em todas as conexões.
+- **Data API desabilitada** na criação do projeto: os schemas não ficam expostos via REST.
+
+### 6.4 Disponibilidade
+
+O plano gratuito do Supabase **pausa o projeto após cerca de 7 dias sem atividade**. Como o n8n roda localmente e depende do computador ligado, um agendamento no **GitHub Actions** executa uma consulta simples (`SELECT 1`) semanalmente, mantendo o banco ativo para o dashboard público.
+
+---
+
+## 7. Como rodar o projeto
+
+### 7.1 Pré-requisitos
+
+Python 3.11 · Node.js 20 ou superior (para o n8n) · Git · conta no Supabase · conta no Streamlit Community Cloud.
+
+### 7.2 Banco de dados
+
+No **SQL Editor** do Supabase, executar os scripts de `sql/` **nesta ordem**:
+
+| Script | Conteúdo |
+|---|---|
+| `01_schemas.sql` | Schemas `bronze`, `silver`, `gold` e `controle` |
+| `02_controle.sql` | Tabelas de controle |
+| `03_bronze.sql` | `bronze.resposta_api` e índice |
+| `04_silver.sql` | Dimensões e fatos |
+| `05_gold.sql` | Tabelas da gold |
+| `06_seed.sql` | `dim_indicador`, `dim_calendario` e `gold.parametro` |
+| `07_views.sql` | `controle.vw_ultimo_periodo` |
+| `08_roles.sql` | Usuários `radar_pipeline` e `radar_app` e permissões |
+
+Depois, definir as senhas manualmente (fora de qualquer arquivo versionado):
+```sql
+ALTER ROLE radar_pipeline WITH PASSWORD '...';
+ALTER ROLE radar_app WITH PASSWORD '...';
+```
+
+### 7.3 Ambiente Python (Windows / PowerShell)
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+Copy-Item .env.example .env      # depois, preencher o .env
+```
+
+Se o PowerShell bloquear a ativação do ambiente virtual:
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+### 7.4 Pipeline
+
+```powershell
+python -m src.pipeline --modo completo     # primeira carga
+python -m src.pipeline                     # execuções seguintes (incremental)
+```
+
+### 7.5 Dashboard
+
+```powershell
+streamlit run src/app/app.py
+```
+
+Deploy: Streamlit Community Cloud → apontar para `src/app/app.py`, Python 3.11, e cadastrar as credenciais do `radar_app` em *Secrets*.
+
+### 7.6 n8n
+
+```powershell
+npm install -g n8n
+$env:GENERIC_TIMEZONE = "America/Sao_Paulo"
+$env:NODES_EXCLUDE = "[]"        # libera o nó Execute Command, se vier desabilitado
+n8n start
+```
+
+No editor do n8n (`http://localhost:5678`):
+1. Importar `n8n/workflow.json`.
+2. Criar a credencial Postgres com o usuário `radar_pipeline` (Session pooler, SSL).
+3. No nó *Execute Command*, usar o Python do ambiente virtual:
+   `cd /d C:\caminho\do\projeto && .venv\Scripts\python.exe -m src.pipeline --origem n8n`
+4. Ativar o workflow.
