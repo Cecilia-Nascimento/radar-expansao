@@ -97,7 +97,7 @@ Data: 2026-12-13
 - Hipótese mais provável: LIMITE DE REQUISIÇÕES / bloqueio por cliente (cookies, User-Agent ou IP).
   O bloqueio retorna a mesma página genérica do OpenShift → parece queda do servidor, mas não é.
 - Teste "sem datas": INCONCLUSIVO (a chamada sem datas foi a 2ª do navegador).
-- dim_calendario: TODOS os dias, com flag de dia útil — não derivar de uma fonte (herdaria os buracos)
+- ~~dim_calendario: TODOS os dias, com flag de dia útil~~ → revisado no spec (3.2, decisão 5): dia útil depende de feriados, que nenhuma fonte publica. A dim_calendario terá só fl_fim_de_semana; os dias úteis do câmbio são definidos pela própria fonte.
 - NÃO preencher buracos (sem forward fill) na silver → média mensal do câmbio sobre os dias úteis com cotação
 
 ### Consequências para a ingestão
