@@ -1,4 +1,4 @@
-# Spec: Radar de Expansão · FarmaBem Popular
+# Spec Radar de Expansão · FarmaBem Popular
 
 > **Especificação técnica**: como o sistema é construído.
 > O *quê* e o *porquê* de negócio estão no [`prd.md`](prd.md).
@@ -177,3 +177,272 @@ GET /bcdata.sgs.{serie}/dados?formato=json&dataInicial={dd/MM/aaaa}&dataFinal={d
 - `dataInicial` e `dataFinal` são **sempre** enviadas, e a janela de cada chamada tem **no máximo 10 anos**. Intervalos maiores são divididos em várias janelas.
 - Sem datas, a API não devolve uma mensagem amigável, e sim a mesma página HTML de uma queda real. Por isso a regra é de **prevenção**.
 - Resposta: lista plana `[{"data": "dd/mm/aaaa", "valor": "13.75"}]`, com data e valor como texto.
+
+---
+
+## 3. Modelo de dados
+
+O banco tem quatro schemas:
+
+| Schema | Conteúdo |
+|---|---|
+| `bronze` | Respostas brutas das APIs |
+| `silver` | Modelo estrela tipado e limpo |
+| `gold` | Tabelas que respondem às perguntas do `prd.md` |
+| `controle` | Funcionamento do pipeline (execuções e falhas). Não guarda dado de negócio. |
+
+Todas as tabelas são criadas por scripts DDL versionados em `sql/`. Nenhuma tabela é criada pelo `pandas`.
+
+### 3.1 Bronze e controle
+
+#### `bronze.resposta_api`
+
+Tabela única de aterrissagem (*landing zone*) para todas as fontes. Todas as respostas compartilham o mesmo "envelope", e o `jsonb` aceita qualquer formato de conteúdo.
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `id_resposta` | `BIGINT` | PK, `GENERATED ALWAYS AS IDENTITY` |
+| `id_execucao` | `UUID` | FK → `controle.execucao`. Qual execução gravou a resposta. |
+| `fonte` | `TEXT` | `NOT NULL`, `CHECK (fonte IN ('IBGE', 'BCB'))` |
+| `recurso` | `TEXT` | `NOT NULL`. Nome lógico: `ibge_localidades_municipios`, `ibge_agregado_6579`, `ibge_agregado_6579_periodos`, `bcb_sgs_432`… |
+| `parametros` | `JSONB` | `NOT NULL`. Ex.: `{"tabela": 6579, "variavel": 9324, "periodo": "2026", "uf": 31}` |
+| `url` | `TEXT` | `NOT NULL`. URL completa chamada. |
+| `status_http` | `SMALLINT` | `NOT NULL` |
+| `resposta` | `JSONB` | `NOT NULL`. O JSON inteiro, **sem nenhuma transformação**. |
+| `hash_resposta` | `TEXT` | `NOT NULL`. SHA-256 do conteúdo da resposta. |
+| `dt_ingestao` | `TIMESTAMPTZ` | `NOT NULL DEFAULT now()` |
+
+**Índice:** `(recurso, dt_ingestao DESC)`, para encontrar rapidamente a versão mais recente de cada recurso.
+
+**Regras:**
+- **Append-only:** a tabela nunca recebe `UPDATE` ou `DELETE`.
+- **Lote** = combinação `recurso` + `parametros` (ex.: tabela 6579, MG, 2026).
+- **Sem cópias repetidas:** antes de gravar, compara-se o `hash_resposta` com o da versão mais recente do mesmo lote. Se for igual, não grava (registra "sem mudança" em `controle.execucao`). Se for diferente, grava **uma nova linha**. É assim que as revisões do IBGE ficam guardadas como histórico.
+- **Só respostas válidas:** só são gravadas respostas com status HTTP 200 e corpo JSON válido. Falhas vão para `controle.falha_chamada`.
+- **Versão vigente:** a silver lê sempre a versão mais recente de cada lote (`DISTINCT ON (recurso, parametros) ... ORDER BY dt_ingestao DESC`).
+
+#### `controle.execucao`
+
+Uma linha por execução do pipeline.
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `id_execucao` | `UUID` | PK, `DEFAULT gen_random_uuid()` |
+| `origem` | `TEXT` | `CHECK (origem IN ('manual', 'n8n'))` |
+| `dt_inicio` | `TIMESTAMPTZ` | `NOT NULL DEFAULT now()` |
+| `dt_fim` | `TIMESTAMPTZ` | Preenchida ao final |
+| `status` | `TEXT` | `CHECK (status IN ('em_andamento', 'sucesso', 'parcial', 'falha'))` |
+| `qtd_chamadas` | `INTEGER` | Total de chamadas feitas |
+| `qtd_gravadas` | `INTEGER` | Respostas novas gravadas na bronze |
+| `qtd_sem_mudanca` | `INTEGER` | Respostas idênticas à versão anterior (não gravadas) |
+| `qtd_falhas` | `INTEGER` | Chamadas que falharam após todas as tentativas |
+| `mensagem` | `TEXT` | Resumo ou erro geral |
+
+**Status:** `sucesso` = nenhuma falha · `parcial` = alguma fonte falhou, as outras foram processadas · `falha` = o pipeline não concluiu.
+
+#### `controle.falha_chamada`
+
+Uma linha por chamada que falhou.
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `id_falha` | `BIGINT` | PK, `GENERATED ALWAYS AS IDENTITY` |
+| `id_execucao` | `UUID` | FK → `controle.execucao` |
+| `fonte` | `TEXT` | `'IBGE'` ou `'BCB'` |
+| `recurso` | `TEXT` | Mesmo padrão da bronze |
+| `url` | `TEXT` | URL chamada |
+| `tentativa` | `SMALLINT` | Número da tentativa (1 a 3) |
+| `status_http` | `SMALLINT` | Pode ser nulo (ex.: timeout, sem resposta) |
+| `erro` | `TEXT` | Mensagem de erro |
+| `dt_falha` | `TIMESTAMPTZ` | `DEFAULT now()` |
+
+### 3.2 Silver — modelo estrela
+
+```mermaid
+erDiagram
+    dim_regiao ||--o{ dim_uf : contem
+    dim_uf ||--o{ dim_municipio : contem
+    dim_municipio ||--o{ fato_indicador_municipal : mede
+    dim_indicador ||--o{ fato_indicador_municipal : define
+    dim_indicador ||--o{ fato_macro_diario : define
+    dim_indicador ||--o{ fato_macro_mensal : define
+    dim_calendario ||--o{ fato_macro_diario : data
+    dim_calendario ||--o{ fato_macro_mensal : mes
+    dim_regiao {
+        smallint cod_regiao PK
+        char sigla
+        text nome
+    }
+    dim_uf {
+        smallint cod_uf PK
+        char sigla
+        text nome
+        smallint cod_regiao FK
+    }
+    dim_municipio {
+        integer cod_municipio PK
+        text nome
+        smallint cod_uf FK
+    }
+    dim_indicador {
+        text cod_indicador PK
+        text nome
+        text unidade
+        text fonte
+        text periodicidade
+        text grupo
+    }
+    dim_calendario {
+        date data PK
+        smallint ano
+        smallint mes
+        integer ano_mes
+        boolean fl_fim_de_semana
+    }
+    fato_indicador_municipal {
+        integer cod_municipio PK
+        text cod_indicador PK
+        smallint ano PK
+        numeric valor
+        bigint id_resposta FK
+    }
+    fato_macro_diario {
+        date data PK
+        text cod_indicador PK
+        numeric valor
+        bigint id_resposta FK
+    }
+    fato_macro_mensal {
+        date data PK
+        text cod_indicador PK
+        numeric valor
+        bigint id_resposta FK
+    }
+```
+
+**Decisões de modelagem:**
+
+1. **Formato longo** (`município, indicador, ano, valor`) com uma `dim_indicador`, em vez de uma coluna por indicador. Indicador novo = uma linha nova na dimensão, sem `ALTER TABLE`, e sem células vazias para anos em que o indicador não existe.
+2. **Um grão por tabela fato:** diário (Selic, câmbio) e mensal (IPCA) ficam em fatos separados, para evitar somas e médias erradas entre granularidades.
+3. **A silver guarda o dado no nível em que a fonte entrega:** as 9 faixas etárias do Censo ficam separadas. A soma de 60+ é feita na gold.
+4. **Unidades padronizadas na silver:** o PIB é convertido de mil reais para **reais** (× 1.000).
+5. **Calendário sem "dia útil":** dia útil depende de feriados, que nenhuma fonte publica. A `dim_calendario` tem apenas `fl_fim_de_semana`. A média mensal do câmbio usa os dias em que existe cotação, ou seja, a própria fonte define os dias úteis.
+6. **Rastreabilidade:** toda tabela fato tem `id_resposta` → `bronze.resposta_api`.
+
+#### Dimensões
+
+**`silver.dim_regiao`** — fonte: `/v1/localidades/regioes`
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `cod_regiao` | `SMALLINT` | PK |
+| `sigla` | `CHAR(2)` | `UNIQUE NOT NULL` |
+| `nome` | `TEXT` | `NOT NULL` |
+
+**`silver.dim_uf`** — fonte: `/v1/localidades/estados`
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `cod_uf` | `SMALLINT` | PK |
+| `sigla` | `CHAR(2)` | `UNIQUE NOT NULL` |
+| `nome` | `TEXT` | `NOT NULL` |
+| `cod_regiao` | `SMALLINT` | FK → `dim_regiao` |
+
+**`silver.dim_municipio`** — fonte: `/v1/localidades/municipios`
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `cod_municipio` | `INTEGER` | PK (7 dígitos) |
+| `nome` | `TEXT` | `NOT NULL`. Nome oficial da API de Localidades. |
+| `cod_uf` | `SMALLINT` | FK → `dim_uf`. **Derivado dos 2 primeiros dígitos** de `cod_municipio`. `CHECK (cod_municipio / 100000 = cod_uf)` |
+
+**`silver.dim_calendario`** — gerada por SQL (`generate_series`), não vem de API
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `data` | `DATE` | PK |
+| `ano` | `SMALLINT` | |
+| `mes` | `SMALLINT` | 1 a 12 |
+| `dia` | `SMALLINT` | |
+| `ano_mes` | `INTEGER` | `AAAAMM` (ex.: 202611). Liga com o formato de período do IPCA. |
+| `trimestre` | `SMALLINT` | 1 a 4 |
+| `dia_semana` | `SMALLINT` | ISO: 1 = segunda … 7 = domingo |
+| `fl_fim_de_semana` | `BOOLEAN` | `dia_semana IN (6, 7)` |
+
+Intervalo: de 01/01/2020 até 31/12 do ano seguinte ao atual. O limite é calculado na execução, nunca fixado.
+
+**`silver.dim_indicador`** — dimensão de referência, mantida por script SQL (*seed*) em `sql/`
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `cod_indicador` | `TEXT` | PK |
+| `nome` | `TEXT` | `NOT NULL` |
+| `unidade` | `TEXT` | Unidade **após** a padronização da silver |
+| `fonte` | `TEXT` | `'IBGE'` ou `'BCB'` |
+| `tabela_origem` | `TEXT` | Tabela do IBGE ou série do SGS |
+| `variavel_origem` | `TEXT` | Variável do IBGE (nulo para o BCB) |
+| `categoria_origem` | `TEXT` | Categoria da classificação do IBGE (nula quando não há) |
+| `periodicidade` | `TEXT` | `CHECK (periodicidade IN ('anual', 'mensal', 'diaria'))` |
+| `grupo` | `TEXT` | Agrupamento usado pela gold (ex.: `pop_60_mais`) |
+
+Conteúdo inicial:
+
+| `cod_indicador` | Origem | Unidade | Periodicidade | `grupo` |
+|---|---|---|---|---|
+| `populacao_estimada` | 6579 · var 9324 | pessoas | anual | `populacao` |
+| `pib` | 5938 · var 37 | R$ | anual | `pib` |
+| `pop_censo_total` | 9514 · var 93 · cat 100362 | pessoas | anual | `pop_censo_total` |
+| `pop_censo_60_64` | 9514 · var 93 · cat 93095 | pessoas | anual | `pop_60_mais` |
+| `pop_censo_65_69` | 9514 · var 93 · cat 93096 | pessoas | anual | `pop_60_mais` |
+| `pop_censo_70_74` | 9514 · var 93 · cat 93097 | pessoas | anual | `pop_60_mais` |
+| `pop_censo_75_79` | 9514 · var 93 · cat 93098 | pessoas | anual | `pop_60_mais` |
+| `pop_censo_80_84` | 9514 · var 93 · cat 49108 | pessoas | anual | `pop_60_mais` |
+| `pop_censo_85_89` | 9514 · var 93 · cat 49109 | pessoas | anual | `pop_60_mais` |
+| `pop_censo_90_94` | 9514 · var 93 · cat 60040 | pessoas | anual | `pop_60_mais` |
+| `pop_censo_95_99` | 9514 · var 93 · cat 60041 | pessoas | anual | `pop_60_mais` |
+| `pop_censo_100_mais` | 9514 · var 93 · cat 6653 | pessoas | anual | `pop_60_mais` |
+| `ipca_geral_mensal` | 7060 · var 63 · cat 7169 | % | mensal | `ipca` |
+| `ipca_geral_12m` | 7060 · var 2265 · cat 7169 | % | mensal | `ipca` |
+| `ipca_farma_mensal` | 7060 · var 63 · cat 7662 | % | mensal | `ipca` |
+| `ipca_farma_12m` | 7060 · var 2265 · cat 7662 | % | mensal | `ipca` |
+| `selic_meta` | SGS 432 | % a.a. | diaria | `juros` |
+| `cambio_dolar_compra` | SGS 10813 | R$ | diaria | `cambio` |
+
+A transformação usa esta tabela como **mapa**: a combinação (tabela, variável, categoria) da resposta do IBGE é traduzida para um `cod_indicador`. Incluir um indicador novo é uma alteração de dados no *seed*, não de código.
+
+#### Fatos
+
+**`silver.fato_indicador_municipal`** — grão: **1 município × 1 indicador × 1 ano**
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `cod_municipio` | `INTEGER` | PK, FK → `dim_municipio` |
+| `cod_indicador` | `TEXT` | PK, FK → `dim_indicador` |
+| `ano` | `SMALLINT` | PK |
+| `valor` | `NUMERIC(20,4)` | Nulo quando a fonte publicou `"-"` ou `"..."` |
+| `id_resposta` | `BIGINT` | FK → `bronze.resposta_api` |
+| `dt_atualizacao` | `TIMESTAMPTZ` | `DEFAULT now()`, atualizada a cada upsert |
+
+**`silver.fato_macro_diario`** — grão: **1 dia × 1 indicador** (Selic, câmbio)
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `data` | `DATE` | PK, FK → `dim_calendario` |
+| `cod_indicador` | `TEXT` | PK, FK → `dim_indicador` |
+| `valor` | `NUMERIC(12,4)` | |
+| `id_resposta` | `BIGINT` | FK → `bronze.resposta_api` |
+| `dt_atualizacao` | `TIMESTAMPTZ` | `DEFAULT now()` |
+
+Guarda **exatamente os dias publicados pela fonte**: sem preenchimento de buracos (*forward fill*).
+
+**`silver.fato_macro_mensal`** — grão: **1 mês × 1 indicador** (IPCA)
+
+| Coluna | Tipo | Regra |
+|---|---|---|
+| `data` | `DATE` | PK, FK → `dim_calendario`. **Primeiro dia** do mês de referência (202611 → 2026-11-01). |
+| `cod_indicador` | `TEXT` | PK, FK → `dim_indicador` |
+| `valor` | `NUMERIC(10,4)` | Variação em % |
+| `id_resposta` | `BIGINT` | FK → `bronze.resposta_api` |
+| `dt_atualizacao` | `TIMESTAMPTZ` | `DEFAULT now()` |
+
+**Escrita em todas as tabelas da silver:** upsert pela chave primária (`INSERT ... ON CONFLICT (pk) DO UPDATE`). Reprocessar o mesmo dado não duplica linhas. A chave primária é o que garante a remoção de duplicados exigida pelo enunciado.
