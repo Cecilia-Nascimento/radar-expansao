@@ -256,6 +256,16 @@ Uma linha por chamada que falhou.
 | `erro` | `TEXT` | Mensagem de erro |
 | `dt_falha` | `TIMESTAMPTZ` | `DEFAULT now()` |
 
+#### `controle.vw_ultimo_periodo` (view)
+
+Usada pelo n8n para decidir se há dado novo (Seção 5.5). Não armazena dados: é calculada a partir da bronze e da silver.
+
+| Coluna | Origem |
+|---|---|
+| `recurso` | Ex.: `ibge_agregado_6579`, `bcb_sgs_432` |
+| `ultimo_periodo` | IBGE: maior período presente na última versão de `/periodos` salva na bronze · BCB: maior data em `silver.fato_macro_diario` |
+| `ultima_modificacao` | IBGE: maior data de `modificacao` nessa mesma versão · BCB: nulo |
+
 ### 3.2 Silver — modelo estrela
 
 ```mermaid
@@ -714,3 +724,95 @@ Executados ao final de cada carga. Uma falha **crítica** interrompe o pipeline 
 | `pct_60_mais` entre 0 e 100 | Crítico |
 | IPCA 12m calculado a partir dos 12 meses de variação mensal ≈ IPCA 12m oficial (tolerância de 0,05 p.p.) | Alerta |
 | Número de municípios elegíveis sem dados completos | Alerta (informativo) |
+
+---
+
+## 5. Carga incremental e automação
+
+### 5.1 Princípio
+
+Cada execução busca **apenas o que é novo ou foi revisado** pela fonte. Para isso, combina três mecanismos:
+
+| Mecanismo | O que evita |
+|---|---|
+| Comparação de **período e data de modificação** com o que já foi salvo | Chamar a API para dados que não mudaram |
+| **Hash** da resposta (Seção 3.1) | Gravar na bronze uma cópia idêntica, caso a chamada aconteça mesmo assim |
+| **Upsert** na silver | Duplicar linhas ao reprocessar |
+
+**Primeira execução:** como não há nada salvo, tudo a partir do período inicial de cada fonte é considerado "novo". A carga inicial e a incremental usam **o mesmo código**.
+
+### 5.2 Regra por fonte
+
+| Fonte | Como detecta o que é novo | O que busca |
+|---|---|---|
+| **IBGE Agregados** (6579, 5938, 9514, 7060) | Consulta `/agregados/{tabela}/periodos` e compara com a última versão salva desses metadados na bronze. Um período é "novo" se **não existia** antes **ou** se a sua **data de `modificacao` mudou** (revisão do IBGE). | Só os períodos novos ou revisados, a partir do período inicial da fonte, em lotes (1 UF × 1 período; IPCA: 12 meses por chamada) |
+| **IBGE Localidades** | Não há metadado de período | Sempre as 3 chamadas (volume pequeno). O hash evita gravar se nada mudou. |
+| **BCB SGS** (432, 10813) | Última data presente em `silver.fato_macro_diario` para o indicador | `dataInicial` = última data salva **menos 30 dias** (janela de sobreposição, para capturar ajustes tardios); `dataFinal` = hoje. Janelas de até 10 anos. |
+
+**Períodos iniciais** (definidos no `prd.md` e mantidos em `src/config.py`):
+
+| Fonte | Período inicial |
+|---|---|
+| 6579 | 2024 |
+| 5938 | 2022 |
+| 9514 | 2022 |
+| 7060 | 202001 |
+| BCB (432, 10813) | 01/01/2020 |
+
+**Por que comparar a data de modificação, e não só o período:** a exploração mostrou que o IBGE revisa dados antigos. A estimativa de população de 2025 foi revisada em 28/08/2026, e a publicação de dez/2025 do PIB revisou 2021 e 2022. Uma carga que olhasse só "apareceu ano novo?" nunca perceberia essas revisões, e o ranking ficaria com valores desatualizados.
+
+### 5.3 Atualização das camadas
+
+| Camada | Comportamento em cada execução |
+|---|---|
+| Bronze | Recebe só respostas novas ou alteradas (hash diferente) |
+| Silver | Processa só os lotes que receberam nova versão na execução (modo incremental, Seção 4.1) |
+| Gold | **Sempre recalculada por inteiro.** É pequena, e alguns resultados mudam mesmo sem dado novo (ex.: a virada do mês inclui um novo mês completo em `contexto_macro`). |
+
+### 5.4 Ponto de entrada do pipeline
+
+```
+python -m src.pipeline [--origem manual|n8n] [--fontes ibge,bcb] [--modo incremental|completo]
+```
+
+| Argumento | Padrão | Uso |
+|---|---|---|
+| `--origem` | `manual` | Registrada em `controle.execucao.origem` |
+| `--fontes` | `ibge,bcb` | Permite processar só uma fonte |
+| `--modo` | `incremental` | `completo` reprocessa a silver a partir de toda a bronze, sem chamar as APIs |
+
+**Código de saída:** `0` = sucesso ou sucesso parcial (detalhes em `controle.execucao`) · diferente de `0` = falha (o pipeline não concluiu ou um teste crítico de qualidade falhou).
+
+### 5.5 Workflow do n8n
+
+```mermaid
+flowchart TD
+    A["Schedule Trigger<br/>segunda-feira, 10h"] --> B["Postgres<br/>último período salvo<br/>controle.vw_ultimo_periodo"]
+    A --> C["HTTP Request<br/>IBGE /periodos<br/>6579 · 5938 · 9514 · 7060"]
+    B --> D["Code<br/>compara período e modificação"]
+    C --> D
+    D --> E{"Há dado novo<br/>no IBGE?"}
+    E -->|sim| F["Execute Command<br/>python -m src.pipeline<br/>--origem n8n --fontes ibge,bcb"]
+    E -->|não| G["Execute Command<br/>python -m src.pipeline<br/>--origem n8n --fontes bcb"]
+    F --> H{"Código de saída = 0?"}
+    G --> H
+    H -->|sim| I["Postgres<br/>lê resumo em controle.execucao"]
+    H -->|não| J["Alerta de falha<br/>opcional: e-mail"]
+```
+
+| Nó | Função |
+|---|---|
+| **Schedule Trigger** | Toda segunda-feira às 10h (fuso `America/Sao_Paulo`). O n8n roda localmente, então o computador precisa estar ligado nesse horário. |
+| **Postgres** (último período) | Lê a view `controle.vw_ultimo_periodo`: último período e última data de modificação salvos por tabela do IBGE, e última data do BCB. |
+| **HTTP Request** | Consulta os metadados `/periodos` das 4 tabelas do IBGE. |
+| **Code** | Compara o que a API oferece com o que está salvo. |
+| **IF** | Decide quais fontes processar. O BCB sempre é processado, porque publica dados novos a cada dia útil. |
+| **Execute Command** | Executa o pipeline Python, que faz a comparação detalhada por lote e atualiza as 3 camadas. |
+| **IF** (código de saída) | Separa sucesso de falha. |
+| **Postgres** (resumo) | Lê o resultado da execução (chamadas, gravações, falhas) para registro no histórico do n8n. |
+
+**Por que a verificação acontece no n8n e também no Python:** o n8n faz uma checagem **resumida** (há período novo ou revisado em alguma tabela?) e decide **quais fontes** processar. Isso deixa a lógica visível no workflow, como pede o enunciado. O Python faz a checagem **detalhada**, lote a lote, que seria complexa demais para nós visuais.
+
+**Evidência exigida:** o workflow é exportado para `n8n/workflow.json`, e o print de uma execução bem-sucedida fica em `docs/`.
+
+**Observação:** em versões recentes do n8n, o nó *Execute Command* pode vir desabilitado por padrão, por segurança. A liberação é feita por variável de ambiente na inicialização do n8n (ver Seção 7).
