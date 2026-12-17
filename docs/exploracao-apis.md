@@ -30,7 +30,7 @@ Data: 2026-12-13
 - Caminho: [variável] → resultados[] → series[] → localidade.id + serie{ano: valor}
 - Código do município: localidade.id (7 dígitos; os 2 primeiros = UF. Ex.: 31 = MG)
 - Ano: é a CHAVE do objeto "serie" (não existe campo "ano")
-- Valor: vem como TEXTO ("6365") → converter para número na silver; "-" e "..." → NULL
+- Valor: vem como TEXTO ("6365") → converter para número na silver; ~~"-" e "..." → NULL~~ → revisado no spec (4.2): seguir a legenda oficial do IBGE ("-" = zero absoluto → 0; "..", "..." e "X" → NULL)
 - Nome: vem com sufixo " - MG" → não usar. O nome oficial vem da API de Localidades.
 - Volume: só MG/2024 já gera resposta grande → lotes por UF e por ano são obrigatórios
 
@@ -62,11 +62,12 @@ Data: 2026-12-13
 - P5 respondida: medicamentos subindo ABAIXO da inflação geral.
 - Estrutura: variáveis[] → resultados[] (1 por categoria) → series[] (1 por localidade) → serie{período: valor}
   → mesma estrutura das tabelas 6579, 5938 e 9514 → UMA função genérica de achatamento.
-- ⚠️ Valores negativos ("-0.07"): só converter para NULL quando o valor for EXATAMENTE "-" ou "...".
+- ⚠️ Valores negativos ("-0.07"): a comparação com os símbolos é por IGUALDADE EXATA, nunca por "contém" (tratamento dos símbolos: ver spec 4.2).
 - Decimal com ponto ("0.14").
 
 ## C1 — Selic (432)
 - 13/12/2026 13:44: API do BCB FORA DO AR (página HTML do OpenShift: "Application is not available")
+  → reinterpretado no C2: provável limite de requisições / bloqueio por cliente, não queda do servidor
 - Lição 1: a ingestão precisa de retry com backoff + registro da falha sem derrubar o pipeline
 - Lição 2: validar que a resposta é JSON antes de gravar na bronze (erro pode vir como HTML, às vezes com status 200)
 - Falhas vão para log de execução, não para a bronze
@@ -91,13 +92,13 @@ Data: 2026-12-13
 ### Formato dos dados
 - Lista plana [{"data": "dd/mm/aaaa", "valor": "5.3430"}] — data e valor como TEXTO
 - SÓ DIAS ÚTEIS (sem fins de semana e feriados) × Selic: TODOS os dias corridos
-- 4 casas decimais → NUMERIC(10,4) na silver (nunca FLOAT para valor financeiro)
+- 4 casas decimais → NUMERIC(12,4) na silver (nunca FLOAT para valor financeiro)
 
 ### Conclusões
 - Hipótese mais provável: LIMITE DE REQUISIÇÕES / bloqueio por cliente (cookies, User-Agent ou IP).
   O bloqueio retorna a mesma página genérica do OpenShift → parece queda do servidor, mas não é.
 - Teste "sem datas": INCONCLUSIVO (a chamada sem datas foi a 2ª do navegador).
-- ~~dim_calendario: TODOS os dias, com flag de dia útil~~ → revisado no spec (3.2, decisão 5): dia útil depende de feriados, que nenhuma fonte publica. A dim_calendario terá só fl_fim_de_semana; os dias úteis do câmbio são definidos pela própria fonte.
+-  ~~dim_calendario: TODOS os dias, com flag de dia útil~~ → revisado no spec (3.2, decisão 5): dia útil depende de feriados, que nenhuma fonte publica. A dim_calendario terá só fl_fim_de_semana; os dias úteis do câmbio são definidos pela própria fonte.
 - NÃO preencher buracos (sem forward fill) na silver → média mensal do câmbio sobre os dias úteis com cotação
 
 ### Consequências para a ingestão
@@ -125,3 +126,11 @@ Data: 2026-12-13
 - Caso de borda: município sem dado em 2022 (Censo/PIB) → crescimento, % 60+ e PIB per capita impossíveis.
   REGRA: entra no ranking só quem tem TODOS os critérios; os excluídos são listados.
 - Total de municípios: não fixar 5.570 no código → contar na silver (provavelmente 5.571).
+
+## E1 — Legenda dos símbolos do IBGE (SIDRA)
+- Encontrada durante a pesquisa da tabela 9514 (legenda das tabelas do SIDRA):
+  - "-"   = zero absoluto, não resultante de cálculo ou arredondamento
+  - ".."  = valor não se aplica
+  - "..." = valor não disponível
+  - "X"   = valor inibido para não identificar o informante
+- Consequência: "-" NÃO é dado ausente. Tratar como 0 (divergência documentada em relação ao enunciado, ver spec 4.2).
