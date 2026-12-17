@@ -381,7 +381,7 @@ Intervalo: de 01/01/2020 até 31/12 do ano seguinte ao atual. O limite é calcul
 | `fonte` | `TEXT` | `'IBGE'` ou `'BCB'` |
 | `tabela_origem` | `TEXT` | Tabela do IBGE ou série do SGS |
 | `variavel_origem` | `TEXT` | Variável do IBGE (nulo para o BCB) |
-| `categoria_origem` | `TEXT` | Categoria da classificação do IBGE (nula quando não há) |
+| `categoria_origem` | `TEXT` | Categoria da classificação do IBGE, no formato `classificação:categoria` (ex.: `287:93095`). Nula quando não há. |
 | `periodicidade` | `TEXT` | `CHECK (periodicidade IN ('anual', 'mensal', 'diaria'))` |
 | `grupo` | `TEXT` | Agrupamento usado pela gold (ex.: `pop_60_mais`) |
 
@@ -594,3 +594,123 @@ Exemplos: 🟢🟢🟢 → favorável · 🟢🟢🟡 → favorável · 🟢🟢
 A regra exige mais para recomendar investir do que para recomendar cautela, coerente com uma decisão de expansão.
 
 **Por que o IPCA farmacêutico não é um sinal:** para uma farmácia, a direção "boa" é ambígua. Remédio subindo acima da inflação pode significar receita maior por venda ou perda de acesso do público B, C e D. Além disso, o preço é regulado (CMED). Transformar o indicador em verde ou vermelho seria criar uma regra que os dados não sustentam. Ele é apresentado de forma **descritiva** (P5).
+
+---
+
+## 4. Regras de transformação
+
+### 4.1 Bronze → Silver: qual versão é processada
+
+- **Versão vigente:** para cada lote (`recurso` + `parametros`), a silver usa **apenas a resposta mais recente** da bronze:
+  ```sql
+  SELECT DISTINCT ON (recurso, parametros) *
+  FROM bronze.resposta_api
+  ORDER BY recurso, parametros, dt_ingestao DESC;
+  ```
+- **Modo incremental** (padrão): processa só os lotes que receberam uma nova versão na execução atual (`id_execucao`).
+- **Modo completo:** reprocessa todas as versões vigentes. É usado na primeira carga ou para corrigir uma regra de transformação, **sem chamar as APIs de novo**.
+- Os dois modos são seguros para repetir (idempotentes), porque a escrita é upsert pela chave primária.
+
+### 4.2 Regras gerais de limpeza
+
+| Regra | Detalhe |
+|---|---|
+| **Símbolos do IBGE** | Comparação por **igualdade exata** do texto (após remover espaços nas pontas), nunca por "contém". Ver tabela abaixo. |
+| **Números negativos** | `"-0.07"` é um número válido (deflação), não um símbolo. A regra de igualdade exata garante isso. |
+| **Conversão numérica** | Texto com ponto decimal (`"0.14"`, `"5.3430"`) → `NUMERIC`. Nunca `FLOAT` para valores financeiros. |
+| **Códigos** | Códigos de município, UF e região → `INTEGER`/`SMALLINT` em todas as tabelas (texto nos Agregados, número nas Localidades). |
+| **Nomes** | Nomes de localidade vêm **apenas** da API de Localidades. Os nomes que aparecem nas respostas dos Agregados (`"Abadia dos Dourados - MG"`, `"Abadia dos Dourados (MG)"`) são ignorados. O cruzamento é sempre pelo código. |
+| **Unidades** | PIB: mil reais × 1.000 → reais. Demais indicadores mantêm a unidade da fonte. |
+| **Duplicados** | Eliminados pela chave primária de cada tabela (upsert). |
+
+**Símbolos especiais do IBGE** (legenda oficial do SIDRA):
+
+| Símbolo | Significado oficial | Tratamento na silver |
+|---|---|---|
+| `-` | Zero absoluto, não resultante de cálculo ou arredondamento | **`0`** |
+| `..` | Valor não se aplica | `NULL` |
+| `...` | Valor não disponível | `NULL` |
+| `X` | Valor inibido para não identificar o informante | `NULL` |
+
+> **Nota sobre o enunciado:** o enunciado orienta tratar `"-"` como nulo. A legenda oficial do IBGE, porém, define `"-"` como **zero absoluto** (ex.: nenhuma pessoa com 100 anos ou mais num município pequeno). Convertê-lo para nulo transformaria "sabemos que é zero" em "não sabemos", o que poderia excluir indevidamente um município do ranking por "dado incompleto". Por isso segue-se a semântica oficial. `..`, `...` e `X` viram nulo.
+
+**Formatos de período:**
+
+| Origem | Formato | Conversão |
+|---|---|---|
+| IBGE anual | `"2024"` | `ano SMALLINT = 2024` |
+| IBGE mensal | `"202611"` | `data DATE = 2026-11-01` (primeiro dia do mês) |
+| BCB diário | `"13/12/2026"` | `data DATE = 2026-12-13` |
+
+### 4.3 Achatamento genérico do IBGE Agregados
+
+Todas as tabelas dos Agregados (6579, 5938, 9514, 7060) têm a mesma estrutura, e **uma única função** percorre os quatro níveis:
+
+```
+variáveis[]                          → id da variável
+  └─ resultados[]                    → um bloco por combinação de categorias
+       ├─ classificacoes[]           → {id_classificação: {id_categoria: nome}}
+       └─ series[]                   → um bloco por localidade
+            ├─ localidade.id         → código da localidade
+            └─ serie{período: valor} → uma linha por par período/valor
+```
+
+Cada combinação vira **uma linha**: `tabela, variável, categorias, código da localidade, período, valor bruto`.
+
+⚠️ A função percorre **todos** os itens de `resultados[]`, nunca só o primeiro: na tabela 9514 há um bloco por faixa etária, e na 7060 um por categoria do IPCA.
+
+**Mapeamento para `cod_indicador`:** a combinação (tabela, variável, categoria) é procurada na `silver.dim_indicador`. O campo `categoria_origem` usa o formato `classificação:categoria` (ex.: `287:93095`, `315:7169`). Nas tabelas com mais de uma classificação (9514), as classificações fixadas no "Total" (Sexo `2:6794`, Forma de declaração `286:113635`) são **validadas**: se vier outra categoria, a chamada estava errada.
+
+**Combinação não mapeada → erro.** Se aparecer uma combinação que não existe na `dim_indicador`, o pipeline **interrompe com erro**, em vez de descartar o dado em silêncio. É sinal de configuração incorreta.
+
+**Destino:**
+- localidade N6 (município), período anual → `fato_indicador_municipal`;
+- localidade N1 (Brasil), período mensal → `fato_macro_mensal`.
+
+### 4.4 Localidades → dimensões
+
+| Origem | Destino | Regras |
+|---|---|---|
+| `/regioes` | `dim_regiao` | `id` → `cod_regiao`; `sigla`; `nome` |
+| `/estados` | `dim_uf` | `id` → `cod_uf`; `regiao.id` → `cod_regiao` |
+| `/municipios` | `dim_municipio` | `id` → `cod_municipio`; `cod_uf` = `cod_municipio / 100000` (2 primeiros dígitos). O aninhamento (`microrregiao` ou `regiao-imediata`) **não é usado** para obter a UF. Quando a UF do aninhamento existir, ela é comparada com a derivada do código, como teste de qualidade. |
+
+Ordem de carga: `dim_regiao` → `dim_uf` → `dim_municipio` (respeita as chaves estrangeiras).
+
+`silver.dim_calendario` é gerada por SQL (`generate_series`), de 01/01/2020 até 31/12 do ano seguinte ao atual.
+
+### 4.5 BCB → `fato_macro_diario`
+
+| Origem | Destino |
+|---|---|
+| `data` (`"dd/mm/aaaa"`) | `data DATE` |
+| `valor` (texto) | `valor NUMERIC(12,4)` |
+| série 432 | `cod_indicador = 'selic_meta'` |
+| série 10813 | `cod_indicador = 'cambio_dolar_compra'` |
+
+Grava **exatamente os dias publicados pela fonte**. Sem preenchimento de dias faltantes (*forward fill*).
+
+### 4.6 Silver → Gold
+
+As regras de cálculo da gold estão descritas na Seção 3.3. Elas são implementadas em scripts SQL versionados em `sql/gold/`, executados nesta ordem:
+
+1. `gold.parametro` (seed)
+2. Validação: soma dos pesos = 1
+3. `gold.indicadores_municipio`
+4. `gold.ranking_expansao` (depende da anterior)
+5. `gold.contexto_macro`
+
+### 4.7 Testes de qualidade de dados
+
+Executados ao final de cada carga. Uma falha **crítica** interrompe o pipeline antes da gold. Uma falha de **alerta** é registrada em `controle.execucao.mensagem` e o pipeline continua.
+
+| Teste | Nível |
+|---|---|
+| Total de municípios na `dim_municipio` = total retornado pela API de Localidades | Crítico |
+| UF derivada do código = UF do aninhamento (quando existir) | Crítico |
+| Todo `cod_municipio` dos fatos existe na `dim_municipio` (garantido por FK) | Crítico |
+| Soma dos pesos em `gold.parametro` = 1 | Crítico |
+| Soma das faixas 60+ ≤ população total do Censo, por município | Crítico |
+| `pct_60_mais` entre 0 e 100 | Crítico |
+| IPCA 12m calculado a partir dos 12 meses de variação mensal ≈ IPCA 12m oficial (tolerância de 0,05 p.p.) | Alerta |
+| Número de municípios elegíveis sem dados completos | Alerta (informativo) |
