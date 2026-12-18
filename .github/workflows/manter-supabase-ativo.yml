@@ -1,0 +1,47 @@
+# Mantém o banco do Supabase ativo (spec.md, Seção 6.4).
+# O plano gratuito pausa o projeto após ~7 dias sem atividade; como o n8n roda localmente
+# e depende do computador ligado, este agendamento no GitHub garante que o dashboard
+# público continue funcionando.
+#
+# Usa o usuário SOMENTE LEITURA (radar_app): faz apenas uma consulta na gold.
+# Credenciais: Settings > Secrets and variables > Actions (nunca no código).
+
+name: Manter Supabase ativo
+
+on:
+  schedule:
+    - cron: "17 12 * * 1,4"   # segundas e quintas, 09:17 (horário de Brasília)
+  workflow_dispatch:           # permite rodar manualmente pela aba Actions
+
+jobs:
+  consulta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Instalar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar driver do PostgreSQL
+        run: pip install psycopg2-binary==2.9.10
+
+      - name: Consultar a gold
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import os
+          import psycopg2
+
+          conexao = psycopg2.connect(
+              host=os.environ["DB_HOST"], port=5432, dbname="postgres",
+              user=os.environ["DB_USER"], password=os.environ["DB_PASSWORD"],
+              sslmode="require", connect_timeout=30,
+          )
+          with conexao, conexao.cursor() as cursor:
+              cursor.execute("SELECT count(*) FROM gold.ranking_expansao")
+              print(f"Supabase ativo. Municípios no ranking: {cursor.fetchone()[0]}")
+          PY
