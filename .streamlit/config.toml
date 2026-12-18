@@ -1,0 +1,7 @@
+# Tema do dashboard (sem segredos: este arquivo É versionado; o secrets.toml não)
+[theme]
+base = "dark"
+primaryColor = "#00a888"
+backgroundColor = "#0e1117"
+secondaryBackgroundColor = "#1a1d24"
+textColor = "#efefef"

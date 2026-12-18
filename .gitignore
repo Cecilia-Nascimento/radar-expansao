@@ -1,6 +1,6 @@
 # Segredos — NUNCA versionar
 .env
-.streamlit/secrets.toml
+**/.streamlit/secrets.toml
 
 # Python
 __pycache__/
