@@ -112,6 +112,7 @@ Data: 2026-12-13
 
 ### A validar na Etapa 3
 - Comportamento da API quando chamada pelo Python (pode diferir do navegador)
+- ✅ Validado em 17/12/2026: chamadas pelo Python (User-Agent próprio + pausa de 3 s) funcionaram sem bloqueio. Primeira carga: 178 chamadas, 0 falhas.
 
 ## D1 — Localidades
 - Duas hierarquias no mesmo JSON: antiga (microrregião → mesorregião → UF → região) e nova (região imediata → intermediária → UF → região). 4 níveis até a região.
