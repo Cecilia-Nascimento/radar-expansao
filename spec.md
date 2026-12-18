@@ -1,4 +1,4 @@
-# Spec Radar de Expansão · FarmaBem Popular
+# Spec — Radar de Expansão · FarmaBem Popular
 
 > **Especificação técnica**: como o sistema é construído.
 > O *quê* e o *porquê* de negócio estão no [`prd.md`](prd.md).
@@ -745,7 +745,7 @@ Cada execução busca **apenas o que é novo ou foi revisado** pela fonte. Para 
 
 | Fonte | Como detecta o que é novo | O que busca |
 |---|---|---|
-| **IBGE Agregados** (6579, 5938, 9514, 7060) | Consulta `/agregados/{tabela}/periodos` e compara com a última versão salva desses metadados na bronze. Um período é "novo" se **não existia** antes **ou** se a sua **data de `modificacao` mudou** (revisão do IBGE). | Só os períodos novos ou revisados, a partir do período inicial da fonte, em lotes (1 UF × 1 período; IPCA: 12 meses por chamada) |
+| **IBGE Agregados** (6579, 5938, 9514, 7060) | Consulta `/agregados/{tabela}/periodos` (os metadados também são gravados na bronze). Um **lote** é buscado se **nunca foi ingerido** ou se a **data de `modificacao`** do período no IBGE for **igual ou posterior à última ingestão** daquele lote (o IBGE revisou o dado depois que o buscamos). A mesma regra recupera lotes que falharam em execuções anteriores. | Só os períodos novos ou revisados, a partir do período inicial da fonte, em lotes (1 UF × 1 período; IPCA: 12 meses por chamada) |
 | **IBGE Localidades** | Não há metadado de período | Sempre as 3 chamadas (volume pequeno). O hash evita gravar se nada mudou. |
 | **BCB SGS** (432, 10813) | Última data presente em `silver.fato_macro_diario` para o indicador | `dataInicial` = última data salva **menos 30 dias** (janela de sobreposição, para capturar ajustes tardios); `dataFinal` = hoje. Janelas de até 10 anos. |
 
