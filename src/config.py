@@ -47,6 +47,8 @@ AGREGADOS_IBGE = {
         "variaveis": "93",
         # Sexo e Forma de declaração fixados no Total; Idade = Total + faixas de 60 anos ou mais (nível 1)
         "classificacao": "2[6794]|286[113635]|287[100362,93095,93096,93097,93098,49108,49109,60040,60041,6653]",
+        # Classificações fixadas no "Total": a silver valida que vieram assim (spec.md, 4.3)
+        "categorias_fixas": {"2": "6794", "286": "113635"},
         "nivel": "N6",
         "periodo_inicial": "2022",
     },

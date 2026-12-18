@@ -12,6 +12,9 @@ import sys
 from src.controle import finalizar_execucao, iniciar_execucao
 from src.ingestao.bcb import ingerir_bcb
 from src.ingestao.ibge import ingerir_ibge
+from src.transformacao.gold import gerar_gold
+from src.transformacao.qualidade import testar_silver
+from src.transformacao.silver import carregar_silver
 
 log = logging.getLogger("pipeline")
 
@@ -36,7 +39,13 @@ def main() -> int:
         if "bcb" in fontes:
             ingerir_bcb(execucao)
 
-        # Silver e gold: próximas etapas (spec.md, Seções 4 e 3.3)
+        # ---------------------------------------------------------- Silver --
+        log.info("Silver: carga (modo %s)", args.modo)
+        carregar_silver(execucao.id_execucao, args.modo)
+        testar_silver(execucao)
+
+        # ------------------------------------------------------------ Gold --
+        gerar_gold(execucao)
 
     except Exception as erro:  # falha que impede concluir o pipeline
         log.exception("Execução interrompida")
