@@ -99,6 +99,15 @@ O **n8n** roda toda segunda-feira às 10h: consulta o último período salvo no 
 
 Workflow exportado em [`n8n/workflow.json`](n8n/workflow.json). Um agendamento no **GitHub Actions** consulta o banco duas vezes por semana para que o Supabase gratuito não pause.
 
+## Apresentação
+
+**DataFlow Squad** · Pós-graduação em Engenharia de Dados e IA, Xperiun Data Analytics
+Cecilia Nascimento · Gustavo Gutierrez · Cesar Ramos · Rogério Soares · Geovana Costa
+
+[![Capa da apresentação](docs/apresentacao-capa.png)](docs/apresentacao.pdf)
+
+📄 [Apresentação completa (PDF)](docs/apresentacao.pdf)
+
 ## 5. Como rodar
 
 Pré-requisitos: Python 3.11, Node.js 20+, conta no Supabase.
