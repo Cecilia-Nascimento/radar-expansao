@@ -1,0 +1,456 @@
+{
+  "name": "Radar de Expansão - atualização semanal",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "weeksInterval": 1,
+              "triggerAtDay": [
+                1
+              ],
+              "triggerAtHour": 10
+            }
+          ]
+        }
+      },
+      "id": "94539978-6f7a-4208-97b6-d7353b8da487",
+      "name": "Toda segunda às 10h",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "23bc9492-c63f-4c13-a32e-36d5460dd118",
+      "name": "Execução manual (teste)",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT recurso, ultimo_periodo, ultima_modificacao::text AS ultima_modificacao\nFROM controle.vw_ultimo_periodo\nORDER BY recurso;",
+        "options": {}
+      },
+      "id": "2c4f6f07-bfae-4cd4-bb9c-b902f3622e0e",
+      "name": "Último período salvo",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        240,
+        300
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "url": "https://servicodados.ibge.gov.br/api/v3/agregados/6579/periodos",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "radar-expansao/1.0 (projeto academico)"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "8d8ab6cf-19ba-40aa-8379-cd29cec608b8",
+      "name": "IBGE 6579 /periodos",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        300
+      ],
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "url": "https://servicodados.ibge.gov.br/api/v3/agregados/5938/periodos",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "radar-expansao/1.0 (projeto academico)"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "26873765-4222-440a-ad80-4ffa120cc9cc",
+      "name": "IBGE 5938 /periodos",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        700,
+        300
+      ],
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "url": "https://servicodados.ibge.gov.br/api/v3/agregados/9514/periodos",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "radar-expansao/1.0 (projeto academico)"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "133d3510-2409-4d67-9101-1314d585bb03",
+      "name": "IBGE 9514 /periodos",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        300
+      ],
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "url": "https://servicodados.ibge.gov.br/api/v3/agregados/7060/periodos",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "radar-expansao/1.0 (projeto academico)"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "3a61b570-d1a0-4eff-bc00-57e32aa4e3a8",
+      "name": "IBGE 7060 /periodos",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1140,
+        300
+      ],
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Compara o que a API do IBGE oferece com o último período/modificação salvo no banco\n// (spec.md, Seção 5.5). A comparação detalhada, lote a lote, é feita depois pelo Python.\nconst salvos = {};\nfor (const item of $('Último período salvo').all()) salvos[item.json.recurso] = item.json;\n\nconst tabelas = { 6579: 'IBGE 6579 /periodos', 5938: 'IBGE 5938 /periodos',\n                  9514: 'IBGE 9514 /periodos', 7060: 'IBGE 7060 /periodos' };\nconst resumo = [];\nlet ibgeTemNovidade = false;\n\nfor (const [tabela, no] of Object.entries(tabelas)) {\n  const periodos = $(no).all().map(i => i.json);\n  const ultimoApi = periodos.map(p => p.id).sort().at(-1);\n  // 'dd/mm/aaaa' -> 'aaaa-mm-dd' (formato que permite comparar como texto)\n  const modificacaoApi = periodos.map(p => p.modificacao.split('/').reverse().join('-')).sort().at(-1);\n  const salvo = salvos['ibge_agregado_' + tabela] || {};\n  const temNovidade = !salvo.ultimo_periodo\n    || ultimoApi > salvo.ultimo_periodo                       // período novo\n    || !salvo.ultima_modificacao\n    || modificacaoApi > salvo.ultima_modificacao;             // revisão de período antigo\n  if (temNovidade) ibgeTemNovidade = true;\n  resumo.push({ tabela: Number(tabela), ultimo_periodo_api: ultimoApi, ultimo_periodo_salvo: salvo.ultimo_periodo ?? null,\n                modificacao_api: modificacaoApi, modificacao_salva: salvo.ultima_modificacao ?? null, tem_novidade: temNovidade });\n}\n\nreturn [{ json: { ibge_tem_novidade: ibgeTemNovidade, resumo } }];"
+      },
+      "id": "5c3902b8-2068-4740-a25e-f4c94e069c6e",
+      "name": "Compara período e modificação",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "839d9778-f08e-4e3a-987b-6b6cbe44958e",
+              "leftValue": "={{ $json.ibge_tem_novidade }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "a56713e3-3d06-4fbb-88b2-801754eb2544",
+      "name": "Há dado novo no IBGE?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1580,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "command": "cd /d \"C:\\Academico\\Xperiun\\Projeto-Pos-Engenharia\\Projeto02\" && set PYTHONIOENCODING=utf-8 && .venv\\Scripts\\python.exe -m src.pipeline --origem n8n --fontes ibge,bcb"
+      },
+      "id": "dc5b9bd1-c4e6-48eb-9688-0fcf3c4c54e1",
+      "name": "Pipeline: IBGE + BCB",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        1820,
+        200
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "command": "cd /d \"C:\\Academico\\Xperiun\\Projeto-Pos-Engenharia\\Projeto02\" && set PYTHONIOENCODING=utf-8 && .venv\\Scripts\\python.exe -m src.pipeline --origem n8n --fontes bcb"
+      },
+      "id": "10a05a31-bab0-4dfa-9e56-4315d6810bc2",
+      "name": "Pipeline: só BCB",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        1820,
+        400
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "391da0a1-f34c-42cf-8861-ef299cdc339f",
+              "leftValue": "={{ $json.exitCode }}",
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              },
+              "rightValue": 0
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "4f5fac67-1aed-466b-9532-b82bda48cf3f",
+      "name": "Código de saída = 0?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2060,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT dt_inicio, dt_fim, status, qtd_chamadas, qtd_gravadas, qtd_sem_mudanca, qtd_falhas, mensagem\nFROM controle.execucao\nWHERE origem = 'n8n'\nORDER BY dt_inicio DESC\nLIMIT 1;",
+        "options": {}
+      },
+      "id": "5253d213-8b4f-4ae6-bea5-3dcceea60da9",
+      "name": "Resumo em controle.execucao",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2300,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ 'Pipeline falhou (código ' + ($json.exitCode ?? '?') + '). Veja controle.execucao e controle.falha_chamada. ' + ($json.error?.message ?? $json.stderr ?? '').slice(-500) }}"
+      },
+      "id": "0c98804a-5d25-49d7-9d51-e5463a36d62a",
+      "name": "Alerta de falha",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        2300,
+        400
+      ]
+    }
+  ],
+  "connections": {
+    "Toda segunda às 10h": {
+      "main": [
+        [
+          {
+            "node": "Último período salvo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execução manual (teste)": {
+      "main": [
+        [
+          {
+            "node": "Último período salvo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Último período salvo": {
+      "main": [
+        [
+          {
+            "node": "IBGE 6579 /periodos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IBGE 6579 /periodos": {
+      "main": [
+        [
+          {
+            "node": "IBGE 5938 /periodos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IBGE 5938 /periodos": {
+      "main": [
+        [
+          {
+            "node": "IBGE 9514 /periodos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IBGE 9514 /periodos": {
+      "main": [
+        [
+          {
+            "node": "IBGE 7060 /periodos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IBGE 7060 /periodos": {
+      "main": [
+        [
+          {
+            "node": "Compara período e modificação",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compara período e modificação": {
+      "main": [
+        [
+          {
+            "node": "Há dado novo no IBGE?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Há dado novo no IBGE?": {
+      "main": [
+        [
+          {
+            "node": "Pipeline: IBGE + BCB",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Pipeline: só BCB",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pipeline: IBGE + BCB": {
+      "main": [
+        [
+          {
+            "node": "Código de saída = 0?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pipeline: só BCB": {
+      "main": [
+        [
+          {
+            "node": "Código de saída = 0?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Código de saída = 0?": {
+      "main": [
+        [
+          {
+            "node": "Resumo em controle.execucao",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alerta de falha",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Sao_Paulo"
+  },
+  "pinData": {},
+  "tags": []
+}
