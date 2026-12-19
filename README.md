@@ -1,11 +1,11 @@
-# 💊 Radar de Expansão · FarmaBem Popular
+# Radar de Expansão · FarmaBem Popular
 
 > **Onde abrir as próximas farmácias — e se o momento econômico favorece expandir agora.**
 > Lakehouse (bronze → silver → gold) que cruza dados oficiais do **IBGE** e do **Banco Central**, atualizado automaticamente pelo **n8n** e entregue num dashboard **Streamlit**.
 
 ### 🔗 [Abrir o dashboard publicado](https://radar-expansao-farmabem.streamlit.app/)
 
-Projeto Integrador 2 · Pós-graduação em Engenharia de Dados & IA (Xperiun)
+Projeto Integrador 2 · Pós-graduação em Engenharia de Dados & IA (Xperiun) · **DataFlow Squad**: Cecilia Nascimento, Gustavo Gutierrez, Cesar Ramos, Rogério Soares e Geovana Costa
 
 ---
 
@@ -65,7 +65,7 @@ flowchart LR
 
     APP["Streamlit<br/>Radar de Expansão"]
 
-    N8N -.->|consulta último período| BRONZE
+    N8N -.->|consulta último período salvo| LAKE
     N8N -->|dispara| PY
     IBGE_LOC & IBGE_AGR & BCB -->|requests| PY
     PY -->|ingestão| BRONZE
@@ -99,7 +99,7 @@ O **n8n** roda toda segunda-feira às 10h: consulta o último período salvo no 
 
 Workflow exportado em [`n8n/workflow.json`](n8n/workflow.json). Um agendamento no **GitHub Actions** consulta o banco duas vezes por semana para que o Supabase gratuito não pause.
 
-## Apresentação
+## 5. Apresentação
 
 **DataFlow Squad** · Pós-graduação em Engenharia de Dados e IA, Xperiun Data Analytics
 Cecilia Nascimento · Gustavo Gutierrez · Cesar Ramos · Rogério Soares · Geovana Costa
@@ -108,7 +108,7 @@ Cecilia Nascimento · Gustavo Gutierrez · Cesar Ramos · Rogério Soares · Geo
 
 📄 [Apresentação completa (PDF)](docs/apresentacao.pdf)
 
-## 5. Como rodar
+## 6. Como rodar
 
 Pré-requisitos: Python 3.11, Node.js 20+, conta no Supabase.
 
@@ -134,9 +134,13 @@ $env:NODE_OPTIONS = "--use-system-ca"; $env:NODES_EXCLUDE = "[]"; $env:GENERIC_T
 n8n start                                # importar n8n/workflow.json
 ```
 
+**Ao importar o workflow no n8n:**
+- Ajuste o caminho do projeto nos dois nós *Execute Command* (`cd /d "..."`).
+- Crie a credencial Postgres com o usuário `radar_pipeline`, SSL **Require** e o certificado CA do Supabase (Project Settings › Database › SSL Configuration).
+
 Passo a passo detalhado na Seção 7 do [`spec.md`](spec.md).
 
-## 6. Estrutura do repositório
+## 7. Estrutura do repositório
 
 ```
 ├── prd.md · spec.md · agents.md      # planejamento (antes do código)
@@ -152,9 +156,9 @@ Passo a passo detalhado na Seção 7 do [`spec.md`](spec.md).
 └── .github/workflows/                # mantém o Supabase ativo
 ```
 
-## 7. Como eu usei IA neste projeto
+## 8. Como eu usei IA neste projeto
 
-O projeto foi construído com o **Claude** como parceiro de desenvolvimento, com um processo que pode ser auditado:
+O projeto foi construído com o **Claude** como parceiro de desenvolvimento (planejamento, código, SQL e documentação). O **ChatGPT** foi usado apenas como apoio para ideias gerenciais e de mercado, como o perfil do cliente e o raciocínio de negócio por trás da expansão de uma rede de farmácias. O processo com a IA pode ser auditado:
 
 1. **Documentação antes do código.** `prd.md`, `spec.md` e `agents.md` foram escritos e commitados antes da primeira linha de Python. O `agents.md` define as regras que a IA deve seguir neste repositório, e quase todas vieram de problemas reais encontrados na exploração das APIs.
 2. **Decisões discutidas, não aceitas.** Cada decisão foi explicada antes de entrar nos documentos. Contestei a IA em vários pontos, e ela também contestou propostas minhas, sempre com argumento técnico.
@@ -169,7 +173,7 @@ Exemplos de correções feitas durante o processo:
 
 Registro completo, etapa por etapa, em [`prompts/`](prompts/).
 
-## 8. Limitações e próximos passos
+## 9. Limitações e próximos passos
 
 - **Concorrência:** número de farmácias por município (CNES/DATASUS ou Receita Federal). É a principal melhoria.
 - **Renda domiciliar** no lugar do PIB per capita, ou tratamento de valores extremos (ex.: limitar ao percentil 95).
